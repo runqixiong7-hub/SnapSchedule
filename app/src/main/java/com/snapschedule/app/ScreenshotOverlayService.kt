@@ -39,9 +39,10 @@ class ScreenshotOverlayService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var observer: ContentObserver? = null
-    private var lastHandledUri: String? = null
+    private var lastHandledId: Long = -1L
     private var floatingView: View? = null
     private var autoHideRunnable: Runnable? = null
+    private var pendingScanRunnable: Runnable? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -58,6 +59,7 @@ class ScreenshotOverlayService : Service() {
 
     override fun onDestroy() {
         observer?.let { contentResolver.unregisterContentObserver(it) }
+        pendingScanRunnable?.let { mainHandler.removeCallbacks(it) }
         removeFloatingBubble()
         scope.cancel()
         super.onDestroy()
@@ -67,22 +69,16 @@ class ScreenshotOverlayService : Service() {
         val channelId = "snapschedule_monitor"
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(
-                channelId,
-                "截图日程监听",
-                NotificationManager.IMPORTANCE_LOW
+            nm.createNotificationChannel(
+                NotificationChannel(channelId, "截图助手监听", NotificationManager.IMPORTANCE_LOW)
             )
-            nm.createNotificationChannel(ch)
         }
         val pi = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE
+            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )
         val notif = Notification.Builder(this, channelId)
             .setContentTitle("SnapSchedule 正在监听截图")
-            .setContentText("截屏后点击悬浮图标即可自动提取日程")
+            .setContentText("截屏后点击悬浮球可提取日程或快递便签")
             .setSmallIcon(android.R.drawable.ic_menu_today)
             .setContentIntent(pi)
             .build()
@@ -93,7 +89,10 @@ class ScreenshotOverlayService : Service() {
         observer = object : ContentObserver(mainHandler) {
             override fun onChange(selfChange: Boolean, uri: Uri?) {
                 super.onChange(selfChange, uri)
-                checkLatestScreenshot()
+                // 防抖 350ms：等待国产手机系统完成截图文件写入
+                pendingScanRunnable?.let { mainHandler.removeCallbacks(it) }
+                pendingScanRunnable = Runnable { checkLatestScreenshot() }
+                mainHandler.postDelayed(pendingScanRunnable!!, 350)
             }
         }
         contentResolver.registerContentObserver(
@@ -108,9 +107,10 @@ class ScreenshotOverlayService : Service() {
             MediaStore.Images.Media._ID,
             MediaStore.Images.Media.DISPLAY_NAME,
             MediaStore.Images.Media.RELATIVE_PATH,
+            MediaStore.Images.Media.DATE_MODIFIED,
             MediaStore.Images.Media.DATE_ADDED
         )
-        val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+        val sortOrder = "${MediaStore.Images.Media.DATE_MODIFIED} DESC, ${MediaStore.Images.Media._ID} DESC"
         try {
             contentResolver.query(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
@@ -121,67 +121,83 @@ class ScreenshotOverlayService : Service() {
             )?.use { cursor ->
                 if (!cursor.moveToFirst()) return
                 val id = cursor.getLong(0)
+                if (id == lastHandledId) return
+
                 val name = cursor.getString(1) ?: ""
                 val relPath = cursor.getString(2) ?: ""
-                val dateAdded = cursor.getLong(3)
+                val dateMod = cursor.getLong(3)
+                val dateAdd = cursor.getLong(4)
+                val latestTs = maxOf(dateMod, dateAdd)
                 val nowSec = System.currentTimeMillis() / 1000
 
-                val isRecent = (nowSec - dateAdded) in 0..10
-                val isScreenshot = name.contains("screenshot", true) ||
-                    name.contains("截屏", true) ||
-                    relPath.contains("screenshot", true)
+                // 放宽检测窗口到 -2..25s，避免国产 ROM 写入延迟导致漏弹
+                val isRecent = (nowSec - latestTs) in -2..25
+                val lower = "$name $relPath".lowercase()
+                val isScreenshot = lower.contains("screenshot") ||
+                    lower.contains("screen_shot") ||
+                    lower.contains("截屏") ||
+                    lower.contains("screenshots")
 
                 if (isRecent && isScreenshot) {
+                    lastHandledId = id
                     val uri = Uri.withAppendedPath(
                         MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                         id.toString()
                     )
-                    val uriStr = uri.toString()
-                    if (uriStr != lastHandledUri) {
-                        lastHandledUri = uriStr
-                        showFloatingBubble(uri)
-                    }
+                    showDualActionBubble(uri)
                 }
             }
         } catch (_: Exception) {
         }
     }
 
-    private fun showFloatingBubble(screenshotUri: Uri) {
+    private fun showDualActionBubble(screenshotUri: Uri) {
         if (!Settings.canDrawOverlays(this)) return
         removeFloatingBubble()
 
         val dp = { v: Int ->
             TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP,
-                v.toFloat(),
-                resources.displayMetrics
+                TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
             ).toInt()
         }
 
-        val container = LinearLayout(this).apply {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(14), dp(10))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#312E81"))
+                setColor(Color.parseColor("#1E1B4B"))
                 cornerRadius = dp(28).toFloat()
                 setStroke(dp(2), Color.parseColor("#818CF8"))
             }
-            elevation = dp(8).toFloat()
+            elevation = dp(10).toFloat()
         }
 
-        val iconView = TextView(this).apply {
-            text = "📅"
-            textSize = 18f
-        }
-        val labelView = TextView(this).apply {
-            text = " 提取日程"
+        fun makeActionChip(text: String, bgHex: String): TextView = TextView(this).apply {
+            this.text = text
             setTextColor(Color.WHITE)
-            textSize = 14f
+            textSize = 13f
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(bgHex))
+                cornerRadius = dp(20).toFloat()
+            }
         }
-        container.addView(iconView)
-        container.addView(labelView)
+
+        val scheduleBtn = makeActionChip("📅 日程", "#4F46E5")
+        val pickupBtn = makeActionChip("📦 快递", "#0EA5E9")
+        val closeBtn = TextView(this).apply {
+            text = " × "
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 16f
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+        }
+
+        root.addView(scheduleBtn)
+        val gap = View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) }
+        root.addView(gap)
+        root.addView(pickupBtn)
+        root.addView(closeBtn)
 
         val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -198,70 +214,121 @@ class ScreenshotOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
-            x = dp(16)
-            y = dp(180)
+            x = dp(12)
+            y = dp(190)
         }
 
-        var processing = false
-        var startY = 0
-        var touchStartY = 0f
-        var moved = false
+        var busy = false
+        scheduleBtn.setOnClickListener {
+            if (busy) return@setOnClickListener
+            busy = true
+            autoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+            scheduleBtn.text = "⏳ 识别中"
+            pickupBtn.visibility = View.GONE
+            runScheduleExtraction(screenshotUri)
+        }
 
-        container.setOnTouchListener { _, event ->
+        pickupBtn.setOnClickListener {
+            if (busy) return@setOnClickListener
+            busy = true
+            autoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+            pickupBtn.text = "⏳ 识别中"
+            scheduleBtn.visibility = View.GONE
+            runPickupExtraction(screenshotUri)
+        }
+
+        closeBtn.setOnClickListener { removeFloatingBubble() }
+
+        // 支持上下拖动悬浮球
+        var startY = 0
+        var touchY = 0f
+        root.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     startY = params.y
-                    touchStartY = event.rawY
-                    moved = false
-                    true
+                    touchY = event.rawY
+                    false
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dy = (event.rawY - touchStartY).toInt()
-                    if (kotlin.math.abs(dy) > 10) {
-                        moved = true
+                    val dy = (event.rawY - touchY).toInt()
+                    if (kotlin.math.abs(dy) > 15) {
                         params.y = startY + dy
-                        windowManager.updateViewLayout(container, params)
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved && !processing) {
-                        processing = true
-                        autoHideRunnable?.let { mainHandler.removeCallbacks(it) }
-                        labelView.text = " 识别中..."
-                        extractAndOpenApp(screenshotUri)
-                    }
-                    true
+                        windowManager.updateViewLayout(root, params)
+                        true
+                    } else false
                 }
                 else -> false
             }
         }
 
-        windowManager.addView(container, params)
-        floatingView = container
+        windowManager.addView(root, params)
+        floatingView = root
 
         autoHideRunnable = Runnable { removeFloatingBubble() }.also {
-            mainHandler.postDelayed(it, 12000)
+            mainHandler.postDelayed(it, 15000)
         }
     }
 
-    private fun extractAndOpenApp(uri: Uri) {
+    private fun runScheduleExtraction(uri: Uri) {
         scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                ScheduleExtractor.extractFromUri(this@ScreenshotOverlayService, uri)
+            val res = withContext(Dispatchers.IO) {
+                ScheduleExtractor.extractSchedules(this@ScreenshotOverlayService, uri)
             }
-            if (result.events.isNotEmpty()) {
-                ScheduleRepository(this@ScreenshotOverlayService).addEvents(result.events)
+            if (res.events.isNotEmpty()) {
+                val summary = ScheduleRepository(this@ScreenshotOverlayService).addEventsSmart(res.events)
+                val msg = buildString {
+                    append("新增 ${summary.addedCount} 条日程")
+                    if (summary.skippedDuplicates > 0) append("（跳过 ${summary.skippedDuplicates} 条重复）")
+                    if (res.elapsedSec.isNotBlank()) append(" · ${res.elapsedSec}s")
+                    if (summary.conflictMessages.isNotEmpty()) {
+                        append("\n⚠ ").append(summary.conflictMessages.joinToString("；"))
+                    }
+                }
+                ConfigStore.setLastNotice(
+                    this@ScreenshotOverlayService,
+                    msg,
+                    isWarning = summary.conflictMessages.isNotEmpty()
+                )
+                Toast.makeText(this@ScreenshotOverlayService, msg, Toast.LENGTH_LONG).show()
+            } else {
+                ConfigStore.setLastNotice(this@ScreenshotOverlayService, res.message, isWarning = true)
+                Toast.makeText(this@ScreenshotOverlayService, res.message, Toast.LENGTH_SHORT).show()
             }
-            Toast.makeText(this@ScreenshotOverlayService, result.message, Toast.LENGTH_SHORT).show()
             removeFloatingBubble()
-
-            val launchIntent = Intent(this@ScreenshotOverlayService, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                putExtra("refresh", true)
-            }
-            startActivity(launchIntent)
+            openMainApp(tabIndex = 0)
         }
+    }
+
+    private fun runPickupExtraction(uri: Uri) {
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                ScheduleExtractor.extractPickups(this@ScreenshotOverlayService, uri)
+            }
+            if (res.notes.isNotEmpty()) {
+                val (_, counts) = PickupRepository(this@ScreenshotOverlayService).addSmart(res.notes)
+                val (added, skipped) = counts
+                val msg = buildString {
+                    append("新增 ${added} 条快递便签")
+                    if (skipped > 0) append("（跳过 ${skipped} 条重复）")
+                    if (res.elapsedSec.isNotBlank()) append(" · ${res.elapsedSec}s")
+                }
+                ConfigStore.setLastNotice(this@ScreenshotOverlayService, msg, isWarning = false)
+                Toast.makeText(this@ScreenshotOverlayService, msg, Toast.LENGTH_LONG).show()
+            } else {
+                ConfigStore.setLastNotice(this@ScreenshotOverlayService, res.message, isWarning = true)
+                Toast.makeText(this@ScreenshotOverlayService, res.message, Toast.LENGTH_SHORT).show()
+            }
+            removeFloatingBubble()
+            openMainApp(tabIndex = 2)
+        }
+    }
+
+    private fun openMainApp(tabIndex: Int) {
+        startActivity(Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra("target_tab", tabIndex)
+            putExtra("refresh", System.currentTimeMillis())
+        })
     }
 
     private fun removeFloatingBubble() {
@@ -270,8 +337,7 @@ class ScreenshotOverlayService : Service() {
         floatingView?.let {
             try {
                 windowManager.removeView(it)
-            } catch (_: Exception) {
-            }
+            } catch (_: Exception) { }
         }
         floatingView = null
     }
