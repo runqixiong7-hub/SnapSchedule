@@ -19,15 +19,15 @@ enum class ApiProvider(
 ) {
     ZHIPU(
         id = "zhipu",
-        displayName = "智谱 GLM-4V-Flash（国内直连/免费）",
+        displayName = "智谱 GLM-4.6V-Flash（国内直连/免费/更准）",
         defaultBaseUrl = "https://open.bigmodel.cn/api/paas/v4",
-        defaultModel = "glm-4v-flash"
+        defaultModel = "glm-4.6v-flash"
     ),
     QWEN(
         id = "qwen",
-        displayName = "通义千问 Qwen2.5-VL（国内直连）",
+        displayName = "通义千问 Qwen2.5-VL（国内直连/高精度）",
         defaultBaseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        defaultModel = "qwen2.5-vl-7b-instruct"
+        defaultModel = "qwen-vl-plus"
     ),
     GEMINI(
         id = "gemini",
@@ -66,29 +66,23 @@ data class ScheduleEvent(
         return "$cleanTitle|$date|$startTime"
     }
 
-    /** 计算该日程的起止时间戳（毫秒），用于冲突检测与甘特图 */
     fun timeWindowMillis(): Pair<Long, Long>? {
         val d = runCatching { LocalDate.parse(date) }.getOrNull() ?: return null
         val zone = ZoneId.systemDefault()
-        val hasStart = Regex("^\\d{2}:\\d{2}$").matches(startTime)
-        val hasEnd = Regex("^\\d{2}:\\d{2}$").matches(endTime)
-        if (!hasStart) {
-            return null // 无具体时间不参与小时级时间冲突判定
-        }
+        if (!Regex("^\\d{2}:\\d{2}$").matches(startTime)) return null
         val st = runCatching { LocalTime.parse(startTime) }.getOrNull() ?: return null
-        val et = if (hasEnd) {
+        val et = if (Regex("^\\d{2}:\\d{2}$").matches(endTime)) {
             runCatching { LocalTime.parse(endTime) }.getOrNull()
         } else null
         val startMs = LocalDateTime.of(d, st).atZone(zone).toInstant().toEpochMilli()
         val endMs = if (et != null && et.isAfter(st)) {
             LocalDateTime.of(d, et).atZone(zone).toInstant().toEpochMilli()
         } else {
-            startMs + 60L * 60L * 1000L // 未写结束时间默认按 1 小时计算
+            startMs + 60L * 60L * 1000L
         }
         return startMs to endMs
     }
 
-    /** 甘特图截止时间（毫秒） */
     fun deadlineMillis(): Long {
         val d = runCatching { LocalDate.parse(date) }.getOrNull() ?: LocalDate.now()
         val zone = ZoneId.systemDefault()
@@ -100,7 +94,6 @@ data class ScheduleEvent(
         return LocalDateTime.of(d, targetTime).atZone(zone).toInstant().toEpochMilli()
     }
 
-    /** 以任务创建时间为起点、截止时间为终点的进度百分比（0.00 ~ 100.00） */
     fun progressPercent(nowMillis: Long): Double {
         if (done) return 100.0
         val start = createdAtMillis
@@ -114,9 +107,9 @@ data class ScheduleEvent(
         String.format(Locale.US, "%.2f%%", progressPercent(nowMillis))
 }
 
+/** 快递便签（精简版：只记录取件码与存放地点，不再猜测容易出错的快递公司） */
 data class PickupNote(
     val id: String = UUID.randomUUID().toString().take(8),
-    val courier: String,     // 派件快递公司
     val pickupCode: String,  // 取件码
     val location: String,    // 存放地点
     val notes: String = "",
@@ -124,15 +117,11 @@ data class PickupNote(
     val pickedUp: Boolean = false,
     val createdAtMillis: Long = System.currentTimeMillis()
 ) {
-    fun normalizedKey(): String {
-        val code = pickupCode.trim().uppercase(Locale.ROOT).replace(" ", "")
-        val co = courier.trim().lowercase(Locale.ROOT)
-        return "$co|$code"
-    }
+    fun normalizedKey(): String =
+        pickupCode.trim().uppercase(Locale.ROOT).replace(Regex("\\s+"), "")
 }
 
 object ConflictDetector {
-    /** 返回发生时间冲突的所有事件 ID -> 冲突对象标题列表 */
     fun findConflicts(events: List<ScheduleEvent>): Map<String, List<String>> {
         val active = events.filter { !it.done }
         val windows = active.mapNotNull { ev -> ev.timeWindowMillis()?.let { ev to it } }
@@ -160,6 +149,7 @@ object ConfigStore {
     private const val KEY_MODEL = "custom_model"
     private const val KEY_SERVICE_ENABLED = "service_enabled"
     private const val KEY_LAST_NOTICE = "last_notice"
+    private const val KEY_LAST_HANDLED_ID = "last_handled_media_id"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -175,33 +165,27 @@ object ConfigStore {
         val p = prefs(context)
         val specific = p.getString("${KEY_API_KEY}_${provider.id}", "") ?: ""
         if (specific.isNotBlank()) return specific
-        if (provider == ApiProvider.GEMINI) {
-            return p.getString(KEY_LEGACY_GEMINI_KEY, "") ?: ""
-        }
+        if (provider == ApiProvider.GEMINI) return p.getString(KEY_LEGACY_GEMINI_KEY, "") ?: ""
         return ""
     }
 
     fun setApiKey(context: Context, key: String, provider: ApiProvider = getProvider(context)) {
         val edit = prefs(context).edit().putString("${KEY_API_KEY}_${provider.id}", key.trim())
-        if (provider == ApiProvider.GEMINI) {
-            edit.putString(KEY_LEGACY_GEMINI_KEY, key.trim())
-        }
+        if (provider == ApiProvider.GEMINI) edit.putString(KEY_LEGACY_GEMINI_KEY, key.trim())
         edit.apply()
     }
 
-    fun getBaseUrl(context: Context, provider: ApiProvider = getProvider(context)): String {
-        val saved = prefs(context).getString("${KEY_BASE_URL}_${provider.id}", "") ?: ""
-        return saved.ifBlank { provider.defaultBaseUrl }
-    }
+    fun getBaseUrl(context: Context, provider: ApiProvider = getProvider(context)): String =
+        (prefs(context).getString("${KEY_BASE_URL}_${provider.id}", "") ?: "")
+            .ifBlank { provider.defaultBaseUrl }
 
     fun setBaseUrl(context: Context, url: String, provider: ApiProvider = getProvider(context)) {
         prefs(context).edit().putString("${KEY_BASE_URL}_${provider.id}", url.trim()).apply()
     }
 
-    fun getModel(context: Context, provider: ApiProvider = getProvider(context)): String {
-        val saved = prefs(context).getString("${KEY_MODEL}_${provider.id}", "") ?: ""
-        return saved.ifBlank { provider.defaultModel }
-    }
+    fun getModel(context: Context, provider: ApiProvider = getProvider(context)): String =
+        (prefs(context).getString("${KEY_MODEL}_${provider.id}", "") ?: "")
+            .ifBlank { provider.defaultModel }
 
     fun setModel(context: Context, model: String, provider: ApiProvider = getProvider(context)) {
         prefs(context).edit().putString("${KEY_MODEL}_${provider.id}", model.trim()).apply()
@@ -209,6 +193,13 @@ object ConfigStore {
 
     fun isServiceEnabled(context: Context): Boolean =
         prefs(context).getBoolean(KEY_SERVICE_ENABLED, true)
+
+    fun getLastHandledMediaId(context: Context): Long =
+        prefs(context).getLong(KEY_LAST_HANDLED_ID, -1L)
+
+    fun setLastHandledMediaId(context: Context, id: Long) {
+        prefs(context).edit().putLong(KEY_LAST_HANDLED_ID, id).apply()
+    }
 
     fun setLastNotice(context: Context, notice: String, isWarning: Boolean = false) {
         prefs(context).edit()
@@ -305,9 +296,7 @@ class ScheduleRepository(private val context: Context) {
         }
 
         val sorted = sortEvents(current)
-        if (added.isNotEmpty()) {
-            saveAll(sorted)
-        }
+        if (added.isNotEmpty()) saveAll(sorted)
 
         val conflictMap = ConflictDetector.findConflicts(sorted)
         val conflictMsgs = added.mapNotNull { ev ->
@@ -316,7 +305,6 @@ class ScheduleRepository(private val context: Context) {
                 "新建「${ev.title}」与「${hits.joinToString("、")}」时间冲突"
             } else null
         }
-
         return AddSummary(sorted, added.size, skipped, conflictMsgs)
     }
 
@@ -356,7 +344,6 @@ class PickupRepository(private val context: Context) {
                 list.add(
                     PickupNote(
                         id = obj.optString("id", UUID.randomUUID().toString().take(8)),
-                        courier = obj.optString("courier", "未知快递"),
                         pickupCode = obj.optString("pickupCode", ""),
                         location = obj.optString("location", "未指定地点"),
                         notes = obj.optString("notes", ""),
@@ -377,7 +364,6 @@ class PickupRepository(private val context: Context) {
         notes.forEach { n ->
             arr.put(JSONObject().apply {
                 put("id", n.id)
-                put("courier", n.courier)
                 put("pickupCode", n.pickupCode)
                 put("location", n.location)
                 put("notes", n.notes)
@@ -396,10 +382,10 @@ class PickupRepository(private val context: Context) {
         var skipped = 0
         for (n in candidates) {
             val k = n.normalizedKey()
-            if (n.pickupCode.isNotBlank() && keys.contains(k)) {
+            if (k.isNotBlank() && keys.contains(k)) {
                 skipped++
             } else {
-                keys.add(k)
+                if (k.isNotBlank()) keys.add(k)
                 current.add(n)
                 added++
             }

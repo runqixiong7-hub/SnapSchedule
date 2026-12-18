@@ -34,12 +34,16 @@ import kotlinx.coroutines.withContext
 
 class ScreenshotOverlayService : Service() {
 
+    companion object {
+        const val ACTION_SHOW_BUBBLE = "com.snapschedule.app.SHOW_BUBBLE"
+        const val EXTRA_SCREENSHOT_URI = "screenshot_uri"
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var windowManager: WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var observer: ContentObserver? = null
-    private var lastHandledId: Long = -1L
     private var floatingView: View? = null
     private var autoHideRunnable: Runnable? = null
     private var pendingScanRunnable: Runnable? = null
@@ -49,9 +53,18 @@ class ScreenshotOverlayService : Service() {
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         startForegroundCompat()
         registerScreenshotObserver()
+        ScreenshotJobScheduler.schedule(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForegroundCompat()
+        ScreenshotJobScheduler.schedule(this)
+        if (intent?.action == ACTION_SHOW_BUBBLE) {
+            val uriStr = intent.getStringExtra(EXTRA_SCREENSHOT_URI)
+            if (!uriStr.isNullOrBlank()) {
+                showDualActionBubble(Uri.parse(uriStr))
+            }
+        }
         return START_STICKY
     }
 
@@ -78,9 +91,10 @@ class ScreenshotOverlayService : Service() {
         )
         val notif = Notification.Builder(this, channelId)
             .setContentTitle("SnapSchedule 正在监听截图")
-            .setContentText("截屏后点击悬浮球可提取日程或快递便签")
+            .setContentText("截屏后弹出悬浮球：日程 / 快递便签")
             .setSmallIcon(android.R.drawable.ic_menu_today)
             .setContentIntent(pi)
+            .setOngoing(true)
             .build()
         startForeground(1001, notif)
     }
@@ -89,10 +103,12 @@ class ScreenshotOverlayService : Service() {
         observer = object : ContentObserver(mainHandler) {
             override fun onChange(selfChange: Boolean, uri: Uri?) {
                 super.onChange(selfChange, uri)
-                // 防抖 350ms：等待国产手机系统完成截图文件写入
                 pendingScanRunnable?.let { mainHandler.removeCallbacks(it) }
-                pendingScanRunnable = Runnable { checkLatestScreenshot() }
-                mainHandler.postDelayed(pendingScanRunnable!!, 350)
+                pendingScanRunnable = Runnable {
+                    val found = findLatestScreenshotUri(this@ScreenshotOverlayService)
+                    if (found != null) showDualActionBubble(found)
+                }
+                mainHandler.postDelayed(pendingScanRunnable!!, 300)
             }
         }
         contentResolver.registerContentObserver(
@@ -100,55 +116,6 @@ class ScreenshotOverlayService : Service() {
             true,
             observer!!
         )
-    }
-
-    private fun checkLatestScreenshot() {
-        val projection = arrayOf(
-            MediaStore.Images.Media._ID,
-            MediaStore.Images.Media.DISPLAY_NAME,
-            MediaStore.Images.Media.RELATIVE_PATH,
-            MediaStore.Images.Media.DATE_MODIFIED,
-            MediaStore.Images.Media.DATE_ADDED
-        )
-        val sortOrder = "${MediaStore.Images.Media.DATE_MODIFIED} DESC, ${MediaStore.Images.Media._ID} DESC"
-        try {
-            contentResolver.query(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                projection,
-                null,
-                null,
-                sortOrder
-            )?.use { cursor ->
-                if (!cursor.moveToFirst()) return
-                val id = cursor.getLong(0)
-                if (id == lastHandledId) return
-
-                val name = cursor.getString(1) ?: ""
-                val relPath = cursor.getString(2) ?: ""
-                val dateMod = cursor.getLong(3)
-                val dateAdd = cursor.getLong(4)
-                val latestTs = maxOf(dateMod, dateAdd)
-                val nowSec = System.currentTimeMillis() / 1000
-
-                // 放宽检测窗口到 -2..25s，避免国产 ROM 写入延迟导致漏弹
-                val isRecent = (nowSec - latestTs) in -2..25
-                val lower = "$name $relPath".lowercase()
-                val isScreenshot = lower.contains("screenshot") ||
-                    lower.contains("screen_shot") ||
-                    lower.contains("截屏") ||
-                    lower.contains("screenshots")
-
-                if (isRecent && isScreenshot) {
-                    lastHandledId = id
-                    val uri = Uri.withAppendedPath(
-                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                        id.toString()
-                    )
-                    showDualActionBubble(uri)
-                }
-            }
-        } catch (_: Exception) {
-        }
     }
 
     private fun showDualActionBubble(screenshotUri: Uri) {
@@ -194,8 +161,7 @@ class ScreenshotOverlayService : Service() {
         }
 
         root.addView(scheduleBtn)
-        val gap = View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) }
-        root.addView(gap)
+        root.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
         root.addView(pickupBtn)
         root.addView(closeBtn)
 
@@ -239,7 +205,6 @@ class ScreenshotOverlayService : Service() {
 
         closeBtn.setOnClickListener { removeFloatingBubble() }
 
-        // 支持上下拖动悬浮球
         var startY = 0
         var touchY = 0f
         root.setOnTouchListener { _, event ->
@@ -285,9 +250,7 @@ class ScreenshotOverlayService : Service() {
                     }
                 }
                 ConfigStore.setLastNotice(
-                    this@ScreenshotOverlayService,
-                    msg,
-                    isWarning = summary.conflictMessages.isNotEmpty()
+                    this@ScreenshotOverlayService, msg, isWarning = summary.conflictMessages.isNotEmpty()
                 )
                 Toast.makeText(this@ScreenshotOverlayService, msg, Toast.LENGTH_LONG).show()
             } else {
@@ -306,10 +269,9 @@ class ScreenshotOverlayService : Service() {
             }
             if (res.notes.isNotEmpty()) {
                 val (_, counts) = PickupRepository(this@ScreenshotOverlayService).addSmart(res.notes)
-                val (added, skipped) = counts
                 val msg = buildString {
-                    append("新增 ${added} 条快递便签")
-                    if (skipped > 0) append("（跳过 ${skipped} 条重复）")
+                    append("新增 ${counts.first} 条快递便签")
+                    if (counts.second > 0) append("（跳过 ${counts.second} 条重复）")
                     if (res.elapsedSec.isNotBlank()) append(" · ${res.elapsedSec}s")
                 }
                 ConfigStore.setLastNotice(this@ScreenshotOverlayService, msg, isWarning = false)
@@ -319,7 +281,7 @@ class ScreenshotOverlayService : Service() {
                 Toast.makeText(this@ScreenshotOverlayService, res.message, Toast.LENGTH_SHORT).show()
             }
             removeFloatingBubble()
-            openMainApp(tabIndex = 2)
+            openMainApp(tabIndex = 1)
         }
     }
 
@@ -335,9 +297,7 @@ class ScreenshotOverlayService : Service() {
         autoHideRunnable?.let { mainHandler.removeCallbacks(it) }
         autoHideRunnable = null
         floatingView?.let {
-            try {
-                windowManager.removeView(it)
-            } catch (_: Exception) { }
+            try { windowManager.removeView(it) } catch (_: Exception) { }
         }
         floatingView = null
     }

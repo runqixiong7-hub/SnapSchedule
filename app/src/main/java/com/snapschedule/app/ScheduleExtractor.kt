@@ -12,7 +12,6 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.time.DayOfWeek
 import java.time.LocalDate
-import java.time.format.TextStyle
 import java.util.Locale
 
 data class ScheduleExtractionResult(
@@ -29,7 +28,6 @@ data class PickupExtractionResult(
 
 object ScheduleExtractor {
 
-    /** 构造“今天/明天/后天/本周/下周”精确映射表，彻底解决相对日期识别不稳定 */
     private fun buildRelativeDateTable(today: LocalDate): String {
         val sb = StringBuilder()
         val cnDays = mapOf(
@@ -61,25 +59,21 @@ object ScheduleExtractor {
         return sb.toString()
     }
 
-    /** 本地确定性兜底：若模型仍返回了中文相对日期或 MM-DD，强制换算为 YYYY-MM-DD */
     fun normalizeDate(raw: String, today: LocalDate = LocalDate.now()): String {
         val s = raw.trim()
         if (Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(s)) return s
-
         when {
             s.contains("大后天") -> return today.plusDays(3).toString()
             s.contains("后天") -> return today.plusDays(2).toString()
             s.contains("明天") || s.contains("明日") -> return today.plusDays(1).toString()
             s.contains("今天") || s.contains("今日") -> return today.toString()
         }
-
         val nextWeekMatch = Regex("下(?:个)?(?:星期|周)([一二三四五六日天])").find(s)
         if (nextWeekMatch != null) {
             val targetDow = cnCharToDow(nextWeekMatch.groupValues[1])
             val monday = today.minusDays((today.dayOfWeek.value - 1).toLong()).plusDays(7)
             return monday.plusDays((targetDow - 1).toLong()).toString()
         }
-
         val thisWeekMatch = Regex("(?:本|这)?(?:星期|周)([一二三四五六日天])").find(s)
         if (thisWeekMatch != null) {
             val targetDow = cnCharToDow(thisWeekMatch.groupValues[1])
@@ -87,61 +81,57 @@ object ScheduleExtractor {
             val candidate = monday.plusDays((targetDow - 1).toLong())
             return if (candidate.isBefore(today)) candidate.plusDays(7).toString() else candidate.toString()
         }
-
         val ymd = Regex("(\\d{4})[-/.年](\\d{1,2})[-/.月](\\d{1,2})").find(s)
         if (ymd != null) {
-            val y = ymd.groupValues[1].toInt()
-            val m = ymd.groupValues[2].toInt().coerceIn(1, 12)
-            val d = ymd.groupValues[3].toInt().coerceIn(1, 31)
-            return String.format(Locale.US, "%04d-%02d-%02d", y, m, d)
+            return String.format(
+                Locale.US, "%04d-%02d-%02d",
+                ymd.groupValues[1].toInt(),
+                ymd.groupValues[2].toInt().coerceIn(1, 12),
+                ymd.groupValues[3].toInt().coerceIn(1, 31)
+            )
         }
-
         val md = Regex("(\\d{1,2})[-/.月](\\d{1,2})").find(s)
         if (md != null) {
-            val m = md.groupValues[1].toInt().coerceIn(1, 12)
-            val d = md.groupValues[2].toInt().coerceIn(1, 31)
-            return String.format(Locale.US, "%04d-%02d-%02d", today.year, m, d)
+            return String.format(
+                Locale.US, "%04d-%02d-%02d",
+                today.year,
+                md.groupValues[1].toInt().coerceIn(1, 12),
+                md.groupValues[2].toInt().coerceIn(1, 31)
+            )
         }
-
         return today.toString()
     }
 
     private fun cnCharToDow(ch: String): Int = when (ch) {
-        "一" -> 1
-        "二" -> 2
-        "三" -> 3
-        "四" -> 4
-        "五" -> 5
-        "六" -> 6
-        else -> 7
+        "一" -> 1; "二" -> 2; "三" -> 3; "四" -> 4; "五" -> 5; "六" -> 6; else -> 7
     }
 
     private fun buildSchedulePrompt(today: LocalDate): String {
         val table = buildRelativeDateTable(today)
         return """
-            你是高速精准的日程提取引擎。请严格参考以下真实日期对照表换算所有相对日期：
+            你是一个高精度手机全屏截图日程提取器。请先逐行阅读截图中的核心内容，**严格忽略**顶部状态栏时间/电量、聊天软件导航栏、广告弹窗、纯闲聊、表情包、歌名歌词、已发出的消息时间戳。
+            相对日期必须严格按以下对照表换算：
             $table
-            提取截图中所有会议、约会、DDL、课程、出行或提醒事项。
-            只输出纯 JSON 数组，不要包含任何解释或 Markdown 代码块，字段：
-            - "title": string
-            - "date": string (必须是 YYYY-MM-DD)
-            - "start_time": string (24小时制 HH:MM，无则 "")
-            - "end_time": string (24小时制 HH:MM，无则 "")
-            - "location": string (地点/线上会议链接，无则 "")
-            - "category": string (工作/会议/学习/生活/出行/其他)
-            - "notes": string (补充备注，无则 "")
-            无日程则返回 []。
+            提取所有明确要办的日程、会议、约会、课程、DDL、出行、预约、考试或提醒。如果多个时间属于同一事件，请合并为一条（不要拆分重复）。
+            只返回纯 JSON 数组（不要 Markdown 代码块或任何解释），每项字段：
+            - "title": string（简洁动词+事项名，8~20字）
+            - "date": string（YYYY-MM-DD）
+            - "start_time": string（24小时制 HH:MM，无则 ""）
+            - "end_time": string（24小时制 HH:MM，无则 ""）
+            - "location": string（地点或线上会议平台，无则 ""）
+            - "category": string（工作/会议/学习/生活/出行/其他）
+            - "notes": string（关键备注，无则 ""）
+            没有明确日程则返回 []。
         """.trimIndent()
     }
 
     private fun buildPickupPrompt(): String = """
-        你是快递取件信息提取引擎。请从截图中提取所有快递/驿站/快递柜取件信息。
-        只输出纯 JSON 数组，不要包含任何解释或 Markdown 代码块，字段：
-        - "courier": string (派件快递公司，如 顺丰/中通/圆通/申通/韵达/极兔/京东/邮政，不确定则 "")
-        - "pickup_code": string (完整取件码，如 12-3-4567)
-        - "location": string (存放地点/驿站名/快递柜地址)
-        - "notes": string (其他提示如超时时间/手机号尾号，无则 "")
-        无取件信息则返回 []。
+        你是一个高精度快递取件码提取器。请**逐字核对数字和横杠**，忽略顶部状态栏、底部导航栏、广告和无关消息。
+        只提取两项核心信息（**不要提取或猜测快递公司**）：
+        - "pickup_code": string（完整取件码，原样保留横杠和字母数字，如 12-3-4567 或 A01-8892）
+        - "location": string（驿站名称、丰巢/快递柜位置或详细存放地址）
+        - "notes": string（可选：如货架号/超时提示，无则 ""）
+        只返回纯 JSON 数组（不要 Markdown 代码块或解释）。若没有取件码则返回 []。
     """.trimIndent()
 
     fun extractSchedules(context: Context, uri: Uri): ScheduleExtractionResult {
@@ -150,7 +140,7 @@ object ScheduleExtractor {
         if (apiKey.isBlank()) {
             return ScheduleExtractionResult(emptyList(), "请先在右上角设置中填写 ${provider.displayName} 的 API Key")
         }
-        val bytes = readFastJpeg(context, uri)
+        val bytes = readCrispJpeg(context, uri)
             ?: return ScheduleExtractionResult(emptyList(), "无法读取截图文件")
 
         return try {
@@ -158,20 +148,23 @@ object ScheduleExtractor {
             val today = LocalDate.now()
             val raw = callVisionApi(context, provider, apiKey, bytes, buildSchedulePrompt(today))
             val sec = String.format(Locale.US, "%.1f", (System.currentTimeMillis() - t0) / 1000.0)
-            val arr = extractJsonArray(raw) ?: return ScheduleExtractionResult(emptyList(), "未识别到日程（${sec}s）", sec)
+            val arr = extractJsonArray(raw)
+                ?: return ScheduleExtractionResult(emptyList(), "未识别到日程（${sec}s）", sec)
             val list = mutableListOf<ScheduleEvent>()
             val nowMs = System.currentTimeMillis()
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
+                val title = obj.optString("title", "").trim()
+                if (title.isBlank()) continue
                 list.add(
                     ScheduleEvent(
-                        title = obj.optString("title", "未命名日程").ifBlank { "未命名日程" },
+                        title = title,
                         date = normalizeDate(obj.optString("date", today.toString()), today),
                         startTime = normalizeTime(obj.optString("start_time", "")),
                         endTime = normalizeTime(obj.optString("end_time", "")),
-                        location = obj.optString("location", ""),
+                        location = obj.optString("location", "").trim(),
                         category = obj.optString("category", "其他"),
-                        notes = obj.optString("notes", ""),
+                        notes = obj.optString("notes", "").trim(),
                         screenshotUri = uri.toString(),
                         createdAtMillis = nowMs
                     )
@@ -193,14 +186,15 @@ object ScheduleExtractor {
         if (apiKey.isBlank()) {
             return PickupExtractionResult(emptyList(), "请先在右上角设置中填写 ${provider.displayName} 的 API Key")
         }
-        val bytes = readFastJpeg(context, uri)
+        val bytes = readCrispJpeg(context, uri)
             ?: return PickupExtractionResult(emptyList(), "无法读取截图文件")
 
         return try {
             val t0 = System.currentTimeMillis()
             val raw = callVisionApi(context, provider, apiKey, bytes, buildPickupPrompt())
             val sec = String.format(Locale.US, "%.1f", (System.currentTimeMillis() - t0) / 1000.0)
-            val arr = extractJsonArray(raw) ?: return PickupExtractionResult(emptyList(), "未识别到快递信息（${sec}s）", sec)
+            val arr = extractJsonArray(raw)
+                ?: return PickupExtractionResult(emptyList(), "未识别到取件码（${sec}s）", sec)
             val list = mutableListOf<PickupNote>()
             val nowMs = System.currentTimeMillis()
             for (i in 0 until arr.length()) {
@@ -210,17 +204,16 @@ object ScheduleExtractor {
                 if (code.isBlank() && loc.isBlank()) continue
                 list.add(
                     PickupNote(
-                        courier = obj.optString("courier", "").ifBlank { "快递" },
-                        pickupCode = code.ifBlank { "无取件码" },
-                        location = loc.ifBlank { "未注明地点" },
-                        notes = obj.optString("notes", ""),
+                        pickupCode = code.ifBlank { "未识别取件码" },
+                        location = loc.ifBlank { "未注明存放地点" },
+                        notes = obj.optString("notes", "").trim(),
                         screenshotUri = uri.toString(),
                         createdAtMillis = nowMs
                     )
                 )
             }
             if (list.isEmpty()) {
-                PickupExtractionResult(emptyList(), "未识别到快递信息（${sec}s）", sec)
+                PickupExtractionResult(emptyList(), "未识别到取件码（${sec}s）", sec)
             } else {
                 PickupExtractionResult(list, "提取 ${list.size} 条快递便签（${sec}s）", sec)
             }
@@ -236,37 +229,42 @@ object ScheduleExtractor {
         return String.format(Locale.US, "%02d:%02d", h, min)
     }
 
-    /** 采样解码 + 压缩到 960px / 70% JPEG，内存极低、上传极快 */
-    private fun readFastJpeg(context: Context, uri: Uri): ByteArray? {
+    /**
+     * 高清文字优先压缩：针对手机竖屏全屏截图（如 1080×2400），
+     * 按**宽度**限制到 1080px（而不是把高度压成 960px 导致文字糊成一团），
+     * 并用 JPEG 90% 保留锐利边缘。
+     */
+    private fun readCrispJpeg(context: Context, uri: Uri): ByteArray? {
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             context.contentResolver.openInputStream(uri)?.use {
                 BitmapFactory.decodeStream(it, null, bounds)
             }
-            val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+            val origW = bounds.outWidth
             var sample = 1
-            while (maxSide / sample > 1280) {
+            while (origW / sample > 1440) {
                 sample *= 2
             }
-            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
             val bmp = context.contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, decodeOpts)
+                BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
             } ?: return null
 
-            val targetMax = 960
-            val curMax = maxOf(bmp.width, bmp.height)
-            val finalBmp = if (curMax > targetMax) {
-                val scale = targetMax.toFloat() / curMax
+            val maxWidth = 1080
+            val maxHeight = 2400
+            val scaleW = maxWidth.toFloat() / bmp.width
+            val scaleH = maxHeight.toFloat() / bmp.height
+            val scale = minOf(1f, scaleW, scaleH)
+            val finalBmp = if (scale < 1f) {
                 Bitmap.createScaledBitmap(
                     bmp,
-                    (bmp.width * scale).toInt(),
-                    (bmp.height * scale).toInt(),
+                    (bmp.width * scale).toInt().coerceAtLeast(1),
+                    (bmp.height * scale).toInt().coerceAtLeast(1),
                     true
                 )
             } else bmp
 
             ByteArrayOutputStream().use { out ->
-                finalBmp.compress(Bitmap.CompressFormat.JPEG, 70, out)
+                finalBmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
                 if (finalBmp !== bmp) finalBmp.recycle()
                 bmp.recycle()
                 out.toByteArray()
@@ -301,30 +299,26 @@ object ScheduleExtractor {
                         })
                     })
                 })
-                put("generationConfig", JSONObject().put("temperature", 0.05))
+                put("generationConfig", JSONObject().put("temperature", 0.0))
             }
             val body = httpPost(endpoint, payload.toString(), emptyMap())
             JSONObject(body).getJSONArray("candidates")
                 .getJSONObject(0).getJSONObject("content")
                 .getJSONArray("parts").getJSONObject(0).getString("text")
         } else {
-            // OpenAI 兼容格式（智谱 GLM-4V-Flash / 通义千问 Qwen2.5-VL / 自定义）
             val endpoint = "$baseUrl/chat/completions"
             val payload = JSONObject().apply {
                 put("model", model)
-                put("temperature", 0.05)
+                put("temperature", 0.0)
                 put("messages", JSONArray().apply {
                     put(JSONObject().apply {
                         put("role", "user")
                         put("content", JSONArray().apply {
-                            put(JSONObject().apply {
-                                put("type", "text")
-                                put("text", prompt)
-                            })
-                            put(JSONObject().apply {
-                                put("type", "image_url")
-                                put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$b64"))
-                            })
+                            put(JSONObject().put("type", "text").put("text", prompt))
+                            put(JSONObject().put("type", "image_url").put(
+                                "image_url",
+                                JSONObject().put("url", "data:image/jpeg;base64,$b64")
+                            ))
                         })
                     })
                 })
@@ -343,7 +337,7 @@ object ScheduleExtractor {
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 8000
-            readTimeout = 20000
+            readTimeout = 25000
             doOutput = true
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             headers.forEach { (k, v) -> setRequestProperty(k, v) }
